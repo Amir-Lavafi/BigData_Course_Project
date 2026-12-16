@@ -101,7 +101,6 @@ def publish_transactions(
             transaction = transform_transaction(row)
             json_message = json.dumps(transaction)
 
-            # Wait until the next scheduled publishing time
             now = time.perf_counter()
             if now < next_publish_time:
                 time.sleep(next_publish_time - now)
