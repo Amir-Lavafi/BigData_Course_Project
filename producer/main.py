@@ -1,11 +1,14 @@
+
 import pandas as pd
 import json
 import argparse
 
 from datetime import datetime, timezone
+from confluent_kafka import Producer
 
 
 def read_dataset(file_path):
+
     print(f"Reading dataset: {file_path}")
 
     df = pd.read_parquet(file_path)
@@ -16,6 +19,7 @@ def read_dataset(file_path):
 
 
 def normalize_address(address):
+
     if pd.isna(address):
         return None
 
@@ -30,12 +34,12 @@ def normalize_address(address):
 def convert_integer(value, field_name):
 
     if pd.isna(value):
-        raise ValueError(f"Missing required field: {field_name}")
+        raise ValueError(f"Missing field: {field_name}")
 
     if isinstance(value, float):
         if not value.is_integer():
             raise ValueError(
-                f"{field_name} must be an integer, got {value}"
+                f"{field_name} is not an integer: {value}"
             )
 
     return int(value)
@@ -44,6 +48,7 @@ def convert_integer(value, field_name):
 def transform_transaction(row):
 
     transaction = {
+
         "hash": str(row["hash"]),
 
         "block_number": convert_integer(
@@ -75,59 +80,139 @@ def transform_transaction(row):
         "ingestion_time": datetime.now(
             timezone.utc
         ).isoformat()
+
     }
 
     return transaction
 
 
+def delivery_report(err, message):
+
+    if err is not None:
+
+        print(f"Message delivery failed: {err}")
+
+    else:
+
+        print(
+            f"Message delivered to "
+            f"{message.topic()} "
+            f"[partition {message.partition()}]"
+        )
+
+
+def create_producer(broker):
+
+    config = {
+        "bootstrap.servers": broker,
+        "client.id": "ethereum-data-replayer"
+    }
+
+    return Producer(config)
+
+
+def publish_transactions(
+    producer,
+    df,
+    topic,
+    limit
+):
+
+    successful = 0
+    failed = 0
+
+    df = df.sort_values(
+        "block_timestamp",
+        kind="stable"
+    )
+
+    if limit is not None:
+        df = df.head(limit)
+
+    total = len(df)
+
+    print(f"\nPublishing {total} transactions...")
+
+    for _, row in df.iterrows():
+
+        try:
+
+            transaction = transform_transaction(row)
+
+            json_message = json.dumps(
+                transaction,
+                ensure_ascii=False
+            )
+
+            producer.produce(
+                topic=topic,
+                key=transaction["hash"],
+                value=json_message,
+                callback=delivery_report
+            )
+
+            successful += 1
+
+            producer.poll(0)
+
+        except BufferError:
+
+            producer.poll(1)
+
+            failed += 1
+
+        except Exception as e:
+
+            print(f"Error processing transaction: {e}")
+            failed += 1
+
+    remaining = producer.flush(timeout=60)
+
+    print("\n========== PUBLISHING RESULTS ==========")
+    print(f"Successfully queued: {successful}")
+    print(f"Processing errors: {failed}")
+    print(f"Undelivered messages remaining: {remaining}")
+
+
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Ethereum Transaction JSON Transformer"
+        description="Ethereum Kafka Data Replayer"
     )
 
     parser.add_argument(
         "--input",
-        required=True,
-        help="Path to the Parquet dataset"
+        required=True
+    )
+
+    parser.add_argument(
+        "--broker",
+        default="localhost:9092"
+    )
+
+    parser.add_argument(
+        "--topic",
+        default="raw-tx-stream"
     )
 
     parser.add_argument(
         "--limit",
         type=int,
-        default=5,
-        help="Number of transactions to transform"
+        default=5
     )
 
     args = parser.parse_args()
 
     df = read_dataset(args.input)
 
-    print("\nTransforming transactions...")
+    producer = create_producer(args.broker)
 
-    transformed = []
-
-    for _, row in df.head(args.limit).iterrows():
-        message = transform_transaction(row)
-        transformed.append(message)
-
-    print("\n========== JSON MESSAGES ==========")
-
-    for message in transformed:
-        print(json.dumps(message, indent=4))
-
-    output_path = "outputs/sample_messages.jsonl"
-
-    import os
-    os.makedirs("outputs", exist_ok=True)
-
-    with open(output_path, "w", encoding="utf-8") as file:
-        for message in transformed:
-            file.write(
-                json.dumps(message, ensure_ascii=False) + "\n"
-            )
-
-    print(f"\nSaved {len(transformed)} messages to {output_path}")
+    publish_transactions(
+        producer,
+        df,
+        args.topic,
+        args.limit
+    )
 
 
 if __name__ == "__main__":
